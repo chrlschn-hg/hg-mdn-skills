@@ -81,7 +81,7 @@ Tests assert with the fluent `Should()` syntax (`await value.Should().BeEqualTo(
 
 ### `src/backend/Directory.Packages.props`
 
-Central package management is the default: versions live here only; csproj files use bare `<PackageReference Include="..." />`, and an inline `Version` fails with `NU1008`.  `dotnet add package <id> --project <csproj>` writes the `PackageVersion` entry here for you (`--project` is required from the solution root); use `VersionOverride` on one reference only with a reason.  The Aspire host has its own file (`aspire-host.md`).  `TUnit.Core` needs its own entry because `<PROJECT>.Testing` references it; `TUnit.Assertions.Should` is a beta that `Directory.Build.targets` adds to every project that references `TUnit`.  `OpenTelemetry.Instrumentation.EntityFrameworkCore` is a pre-release package: keep it unless a stable one exists.  `Zeeq.Biome` and `Zeeq.Biome.EntityFrameworkCore` (keep their versions equal) are versioned here for the first entity's test setup; nothing references them until then (`hg-mdn-backend`, `references/zeeq-biome.md`).  **The EF Core family is one major line, and it trails the SDK:** `Microsoft.EntityFrameworkCore.*`, `Npgsql.EntityFrameworkCore.PostgreSQL`, and `EFCore.NamingConventions` each require EF Core `< 11`, and the Npgsql provider had no stable 11.x on 2026-11-12, so these entries stay on 10.0.x and run on `net11.0` (ASP.NET Core and the rest of the set are 11.0.0).  When a stable Npgsql 11.x ships, move all three (and `dotnet-ef`) together, then `mise run check`.  Drop packages for features not chosen (for example the Npgsql and EF Core entries when there is no database).
+Central package management is the default: versions live here only; csproj files use bare `<PackageReference Include="..." />`, and an inline `Version` fails with `NU1008`.  `dotnet add package <id> --project <csproj>` writes the `PackageVersion` entry here for you (`--project` is required from the solution root); use `VersionOverride` on one reference only with a reason.  The Aspire host has its own file (`aspire-host.md`).  `TUnit.Core` needs its own entry because `<PROJECT>.Testing` references it; `TUnit.Assertions.Should` is a beta that `Directory.Build.targets` adds to every project that references `TUnit`.  `OpenTelemetry.Instrumentation.EntityFrameworkCore` is a pre-release package: keep it unless a stable one exists.  `Zeeq.Biome` and `Zeeq.Biome.EntityFrameworkCore` (keep their versions equal) are versioned here for the first entity's test setup; nothing references them until then (`hg-mdn-backend`, `references/zeeq-biome.md`).  Keep the .NET, EF Core, and `dotnet-ef` packages on the same servicing patch (`11.0.1`), and keep `Npgsql.EntityFrameworkCore.PostgreSQL` and `EFCore.NamingConventions` on the matching EF Core major (`11.0.0`).  Drop packages for features not chosen (for example the Npgsql and EF Core entries when there is no database).
 
 ```xml
 <Project>
@@ -90,20 +90,20 @@ Central package management is the default: versions live here only; csproj files
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
   </PropertyGroup>
   <ItemGroup>
-    <PackageVersion Include="EFCore.NamingConventions" Version="10.0.1" />
-    <PackageVersion Include="Microsoft.AspNetCore.OpenApi" Version="11.0.0" />
-    <PackageVersion Include="Microsoft.AspNetCore.TestHost" Version="11.0.0" />
-    <PackageVersion Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.15">
+    <PackageVersion Include="EFCore.NamingConventions" Version="11.0.0" />
+    <PackageVersion Include="Microsoft.AspNetCore.OpenApi" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.AspNetCore.TestHost" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.EntityFrameworkCore.Design" Version="11.0.1">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageVersion>
-    <PackageVersion Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.15" />
-    <PackageVersion Include="Microsoft.Extensions.ApiDescription.Server" Version="11.0.0">
+    <PackageVersion Include="Microsoft.EntityFrameworkCore.Relational" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.Extensions.ApiDescription.Server" Version="11.0.1">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageVersion>
-    <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.3" />
-    <PackageVersion Include="Npgsql.OpenTelemetry" Version="10.0.3" />
+    <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="11.0.0" />
+    <PackageVersion Include="Npgsql.OpenTelemetry" Version="11.0.0" />
     <PackageVersion Include="OpenTelemetry" Version="1.21.0" />
     <PackageVersion Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.21.0" />
     <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="1.21.0" />
@@ -2712,7 +2712,6 @@ using <PROJECT>.Api;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Routing;
-using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace <PROJECT>.Runtime.Tests;
@@ -2733,10 +2732,16 @@ public sealed class RouteSecurityLintTests
         "ANY /api/{**unmatched}", // a typo under /api is a 404 for everyone, not a 401
     ];
 
-    private static List<(string Route, bool Secured, bool Anonymous)> Routes()
+    private static readonly Lazy<IReadOnlyList<(string Route, bool Secured, bool Anonymous)>> CachedRoutes =
+        new(BuildRoutes);
+
+    private static IReadOnlyList<(string Route, bool Secured, bool Anonymous)> Routes() =>
+        CachedRoutes.Value;
+
+    // Metadata-only inspection: never call `StartAsync()`, so no Kestrel/TestServer host boots.
+    private static List<(string Route, bool Secured, bool Anonymous)> BuildRoutes()
     {
         var builder = WebApplication.CreateBuilder();
-        builder.WebHost.UseTestServer();
         builder.Services.Add<PROJECT>Authorization();
         builder.Services.Add<PROJECT>Endpoints();
 
@@ -2801,7 +2806,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Metadata;
 using Microsoft.AspNetCore.Routing;
-using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace <PROJECT>.Runtime.Tests;
@@ -2820,11 +2824,14 @@ public sealed class StubLintTests
     // release.
     private static readonly string[] StubOperations = [];
 
-    // The host of `RouteSecurityLintTests.Routes()`: the real endpoints, mapped and never requested.
-    private static List<Endpoint> Endpoints()
+    private static readonly Lazy<IReadOnlyList<Endpoint>> CachedEndpoints = new(BuildEndpoints);
+
+    // Metadata-only inspection: real endpoints mapped without `StartAsync()`, built once per assembly.
+    private static IReadOnlyList<Endpoint> Endpoints() => CachedEndpoints.Value;
+
+    private static List<Endpoint> BuildEndpoints()
     {
         var builder = WebApplication.CreateBuilder();
-        builder.WebHost.UseTestServer();
         builder.Services.Add<PROJECT>Authorization();
         builder.Services.Add<PROJECT>Endpoints();
 

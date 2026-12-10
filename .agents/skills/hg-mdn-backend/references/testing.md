@@ -250,13 +250,22 @@ public sealed class NoteStoreIntegrationTests(PgDatabaseFixture pg) : PgTransact
             .BeEqualTo(created.CreatedAtUtc.TruncateToPostgresPrecision());
 ```
 
-- `[ClassDataSource<PgDatabaseFixture>(Shared = SharedType.PerTestSession)]` boots **one** Postgres container for the whole run, reused by every class that declares it (`PgDatabaseFixture` in `<PROJECT>.Testing`).
+- `[ClassDataSource<PgDatabaseFixture>(Shared = SharedType.PerTestSession)]` is **per test assembly**, not across the whole solution.  In a multi-project solution, point `PgDatabaseFixture` at one shared Postgres server (`<PROJECT>_TEST_POSTGRES` in CI, or Aspire's persistent `postgres-test` container locally) and clone a once-created template database per assembly (`CREATE DATABASE ... TEMPLATE ...`, ~15ms), falling back to Testcontainers only when neither is running (`hg-mdn-scaffold`, `references/data-templates.md`).
 - `PgTransactionalTestBase` opens a `RepeatableRead` transaction in `[Before(Test)]` and always rolls it back in `[After(Test)]`: nothing a test writes is committed, so tests need no cleanup and never collide.
 - Write against `_context`.  Anything that bypasses its transaction (a second connection, raw SQL on another context, un-awaited background work) escapes the rollback and can leak into later tests.
+- When a test genuinely needs multi-connection or host-level isolation (and cannot use `PgTransactionalTestBase`), clone a fresh database from the template with `CreateDatabaseAsync` and drop it in cleanup (`DropDatabaseAsync`) — **never** boot another container or run `MigrateAsync()` / `EnsureCreatedAsync()` per test.
 - Use a **Zeeq Biome chain** for the rows the test needs; the store call under test is then the only thing that is not setup.  Pass `_context` to `TestBiome.Start` and call `BuildAsync()` once.
 - `_context.ChangeTracker.Clear()` between the write and the read, or the test reads the tracked instance and proves nothing.
-- The schema is built once per container with `EnsureCreatedAsync()` from the current model (no migrations): schema changes need a new container, not a new test.  Migrations are verified separately (`dotnet ef migrations has-pending-model-changes`).
+- The schema is built once per template/container with `EnsureCreatedAsync()` from the current model (no migrations): schema changes need a new container/template, not a new test.  Migrations are verified separately (`dotnet ef migrations has-pending-model-changes`).
 - A base class per area is fine when many classes share helpers on top of `PgTransactionalTestBase`.
+
+## Keep the suite fast (anti-patterns)
+
+- **Do not spawn one container per test assembly.**  Share one Postgres server via Aspire `postgres-test` locally and `services: postgres` + `<PROJECT>_TEST_POSTGRES` in CI, cloning the template DB per assembly.
+- **Do not run migrations per test.**  Schema setup happens once in the template DB.
+- **Do not boot the full HTTP pipeline for cheap checks.**  Route-security and stub lints inspect `EndpointDataSource` metadata without calling `WebApplication.StartAsync()` and cache the built route list once per assembly.  Handler guards, status selection, and validation belong in direct handler tests with fake stores — not `TestServer` + Postgres.
+- **Do not serialize whole assemblies with global `[NotInParallel]` locks.**  Give a test that restarts or mutates process-wide state its own isolated fixture instead.
+- **Mark slow benchmarks, recall sweeps, and live-model suites `[Explicit]`** so `mise run check` stays fast.
 
 ## Timestamps through the database
 

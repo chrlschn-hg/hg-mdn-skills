@@ -132,6 +132,14 @@ The database resource name in `AppHost.cs` is the connection string name: `AddDa
 
 `ASPNETCORE_ENVIRONMENT` is `Development` locally (launch profile) and `Production` by default elsewhere.  Gate development-only behavior on `app.Environment.IsDevelopment()` (Scalar, OpenAPI endpoints, detailed errors), never on a custom flag, and inside the setup method that owns it (`Map<PROJECT>OpenApi`), not around the call in `Program.cs`.
 
+## Deployment: configuration over runtime CLI commands
+
+Managed container platforms (AWS ECS/App Runner, Azure Container Apps, Google Cloud Run, Kubernetes) inject configuration through environment variables, mounted files, and command-line arguments — not interactive container CLI jobs.
+
+- **Do not add one-shot operational CLI subcommands** (`--migrate`, `--provision-org`, `--grant-admin`, etc.) to the runtime binary.
+- **Apply migrations automatically on startup** (`AppSettings:Data:AutoMigrate`, default `true`), relying on EF Core's built-in migration locking rather than a custom `pg_advisory_lock`.  When `AutoMigrate` is `false`, fail fast at startup if pending migrations exist.
+- **Bootstrap declaratively and idempotently on startup** (`AppSettings:Bootstrap:*` for initial tenants/organizations; verified-email admin lists evaluated live against verified external identities).  Re-running startup with the same config must be a no-op.
+
 ## Ports
 
 The backend port lives in `Properties/launchSettings.json` (`applicationUrl`); `vite.config.ts` repeats it as the `/api` dev proxy fallback for Vite without Aspire (keep them equal; under Aspire the URL is injected).  Pick a free port per project (`lsof -nP -iTCP:<port> -sTCP:LISTEN`); the dashboard uses the template's fixed `15100` and the other resource ports are assigned by Aspire (`debugging-aspire.md`).

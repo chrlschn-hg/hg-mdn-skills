@@ -31,13 +31,14 @@ Lives in `.config/`, not the root.  Tasks run from the repo root.  `check` is th
 # NOTE: this file lives in `.config/`, not the repo root; tasks run from the repo root.
 
 [tools]
-dotnet = "11.0.100"
+dotnet = "11.0.101"
 node = "26"
 postgres = "18" # provides `psql` (CLI only; the server runs in Aspire)
-"dotnet:Aspire.Cli" = "13.6"
+"dotnet:Aspire.Cli" = "17.0.1"
 "dotnet:CSharpier" = "1.4.0"
 "dotnet:CsharpRepl" = "0.9.2"
-"dotnet:dotnet-ef" = "11.0.0"
+"dotnet:dotnet-affected" = "7.0.1" # incremental affected-project builds and tests
+"dotnet:dotnet-ef" = "11.0.1" # matches the EF Core packages
 "github:cesarferreira/stax" = "0.115.0" # stacked PRs: `st` / `stax` (references/stax.md)
 
 [tasks.stax-skill]
@@ -69,8 +70,34 @@ description = "Regenerate the TypeScript API client from the committed OpenAPI d
 run = "npm run generate --prefix src/app"
 
 [tasks.test]
-description = "Run every test (backend via Microsoft Testing Platform, then front-end; `npm test` regenerates the client first)"
+description = "Run every test (backend against Aspire's `postgres-test` or Testcontainers fallback, then front-end; `npm test` regenerates the client first)"
 run = ["dotnet test --solution <project>.slnx", "npm test --prefix src/app"]
+
+[tasks.affected]
+description = "Build and test only backend projects affected since --from (defaults to HEAD; use --from main for a branch)"
+usage = '''
+flag "--from <ref>" default="HEAD" help="Git baseline to compare against (e.g. HEAD or main)"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p .agents/scratch
+status=0
+dotnet-affected \
+  --filter-file-path <project>.slnx \
+  --from "${usage_from}" \
+  --format slnf \
+  --output-dir .agents/scratch \
+  --output-name affected || status=$?
+if [[ "$status" -eq 166 ]]; then
+  echo "No affected backend projects since ${usage_from}."
+  exit 0
+elif [[ "$status" -ne 0 ]]; then
+  exit "$status"
+fi
+dotnet build .agents/scratch/affected.slnf
+dotnet test --solution .agents/scratch/affected.slnf --no-build --disable-logo
+'''
 
 [tasks.image]
 description = "Build the container image (API + built front-end), stamped with the current commit (none before the first commit)"
@@ -92,7 +119,7 @@ run = [
   "npm run lint --prefix src/app",
   "npm run fmt:check --prefix src/app",
   "csharpier check src host",
-  "dotnet test --solution <project>.slnx",
+  "dotnet test --solution <project>.slnx --no-build",
   "npm test --prefix src/app",
 ]
 ```
@@ -113,7 +140,7 @@ Pins the SDK and selects Microsoft Testing Platform for `dotnet test` (required 
 ```json
 {
   "sdk": {
-    "version": "11.0.100",
+    "version": "11.0.101",
     "rollForward": "latestFeature"
   },
   "test": {

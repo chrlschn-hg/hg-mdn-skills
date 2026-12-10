@@ -120,7 +120,7 @@ Query habits:
 - Multi-tenant data: the tenant id is in every key and every store method takes it (see below).
 - Project to what the caller needs; do not return tracked entities across a layer you do not control.
 - Catch `DbUpdateException` only to translate a specific constraint (for example a unique violation, SQL state `23505`) into a **union case** the store returns (`NameTaken`); let the rest reach the exception handler (`unions-and-closed-hierarchies.md`, "Translate at the edge, once").
-- Time-partitioned tables, unlogged tables, and advisory locks suit special cases; propose them when the data warrants it and **confirm with the user first**, because they are hard to reverse.
+- Time-partitioned tables, unlogged tables, and advisory locks suit special cases; propose them when the data warrants it and **confirm with the user first**, because they are hard to reverse.  Do not wrap `Database.MigrateAsync()` in a manual `pg_advisory_lock`: EF Core / Npgsql already acquires an internal migration lock.
 
 ## Multi-tenant data: the tenant id is part of the key
 
