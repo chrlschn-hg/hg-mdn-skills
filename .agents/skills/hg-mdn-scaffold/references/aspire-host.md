@@ -9,18 +9,18 @@ Versions are a snapshot: replace each with the latest stable at scaffold time.
 
 Notes:
 
-- `AspireUseCliBundle` must be `true` (otherwise the build warns `ASPIRE010`); keep the SDK and
-  package versions equal to the installed Aspire CLI's version line.
+- `AspireUseCliBundle` must be `true` (otherwise the build warns `ASPIRE010`); keep every
+  `Aspire.Hosting.*` package version equal to the installed Aspire CLI's version line (`17.0.1`).
+  Aspire 17 uses `<Project Sdk="Microsoft.NET.Sdk">` with `Aspire.Hosting.AppHost` and
+  `Aspire.Hosting.Dotnet` (`AddDotnetProject(...)`) instead of the obsolete `Aspire.AppHost.Sdk`.
 - The host starts under central package management (`host/Directory.Packages.props`) and
   `TreatWarningsAsErrors`, like `src/backend`.  Add a package with `dotnet add package <id> --project host`.
-- `Projects.<PROJECT>_Runtime` is generated from the project reference; dots in the project name
-  become underscores.
-- **Ports:** fixed are the backend port (`launchSettings.json`, repeated as the `/api` proxy fallback in `vite.config.ts`; under Aspire the URL is injected) and the
+- **Ports:** fixed are the backend port (`launchSettings.json`, repeated as the `/api` proxy fallback in `vite.config.ts`; under Aspire the URL is injected), the optional `postgres-test` port (`5433`, separate from the app DB so local `dotnet test` reuses one persistent container instead of spawning one Testcontainer per test assembly), and the
   AppHost's dashboard, OTLP, and resource-service ports in `host/Properties/launchSettings.json`; change
   them when another AppHost on the machine already uses them.  The front-end and LibreDB ports are assigned
   by Aspire: never pin them (`aspire describe`).  The optional app proxy uses port 80 by default; only one checkout can use that port at a time.
 - **Resource names** are a contract (`aspire` commands, AGENTS.md, `hg-mdn-backend`, `references/debugging-aspire.md`):
-  `postgres`, `app-backend`, `app-frontend`, `kubb-generate-watch`, `libredb`; `app-proxy` appears when enabled.
+  `postgres`, `postgres-test`, `app-backend`, `app-frontend`, `kubb-generate-watch`, `libredb`; `app-proxy` appears when enabled.
 - LibreDB login: `admin@libredb.org` / `P@ssw0rd`.  The credentials are fixed on purpose, like the Postgres ones:
   LibreDB is local-only and the values are public.  The Postgres connection is seeded and managed (locked in the UI).
 - LibreDB is local-only.  It can read and modify the database.  Never expose its port beyond the machine.
@@ -43,7 +43,7 @@ Notes:
 apply to it.  The host repeats both defaults: zero warnings and central package management.
 
 ```xml
-<Project Sdk="Aspire.AppHost.Sdk/13.6.5">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net11.0</TargetFramework>
@@ -56,11 +56,9 @@ apply to it.  The host repeats both defaults: zero warnings and central package 
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\src\backend\runtime\<PROJECT>.Runtime.csproj" />
-  </ItemGroup>
-
-  <ItemGroup>
     <!-- Bare references: versions live in host/Directory.Packages.props (an inline Version fails with NU1008). -->
+    <PackageReference Include="Aspire.Hosting.AppHost" />
+    <PackageReference Include="Aspire.Hosting.Dotnet" />
     <PackageReference Include="Aspire.Hosting.JavaScript" />
     <PackageReference Include="Aspire.Hosting.PostgreSQL" />
     <PackageReference Include="Aspire.Hosting.Yarp" />
@@ -70,19 +68,20 @@ apply to it.  The host repeats both defaults: zero warnings and central package 
 
 ### `host/Directory.Packages.props`
 
-The `Sdk="Aspire.AppHost.Sdk/<version>"` attribute cannot be centralized.  Bump it and every
-`Aspire.Hosting.*` entry together, and keep them equal to the Aspire CLI's version line.
+Keep every `Aspire.Hosting.*` entry on one version, equal to the Aspire CLI's version line (`17.0.1`).
 
 ```xml
 <Project>
-  <!-- Central package management for the AppHost: the SDK and every Aspire.Hosting.* package share one version. -->
+  <!-- Central package management for the AppHost: every Aspire.Hosting.* package shares one version. -->
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
   </PropertyGroup>
   <ItemGroup>
-    <PackageVersion Include="Aspire.Hosting.JavaScript" Version="13.6.5" />
-    <PackageVersion Include="Aspire.Hosting.PostgreSQL" Version="13.6.5" />
-    <PackageVersion Include="Aspire.Hosting.Yarp" Version="13.6.5" />
+    <PackageVersion Include="Aspire.Hosting.AppHost" Version="17.0.1" />
+    <PackageVersion Include="Aspire.Hosting.Dotnet" Version="17.0.1" />
+    <PackageVersion Include="Aspire.Hosting.JavaScript" Version="17.0.1" />
+    <PackageVersion Include="Aspire.Hosting.PostgreSQL" Version="17.0.1" />
+    <PackageVersion Include="Aspire.Hosting.Yarp" Version="17.0.1" />
   </ItemGroup>
 </Project>
 ```
@@ -143,9 +142,18 @@ var postgres = builder
 // The resource name is the connection string name the backend reads (`DataSetup.ConnectionStringName`).
 var db = postgres.AddDatabase("<project>");
 
+// Dedicated Postgres for local integration tests (separate from the app DB).  `PgDatabaseFixture`
+// probes 127.0.0.1:5433 before falling back to Testcontainers, so multi-assembly `dotnet test`
+// runs share one persistent server instead of booting a container per test project.
+var testPgUser = builder.AddParameter("test-pg-user", "postgres", secret: true);
+var testPgPassword = builder.AddParameter("test-pg-password", "postgres", secret: true);
+builder
+    .AddPostgres("postgres-test", userName: testPgUser, password: testPgPassword, port: 5433)
+    .WithLifetime(ContainerLifetime.Persistent);
+
 // Backend.  CSharpRepl: in run mode, pass the startup-hook environment so `csharprepl connect` can attach.
 var backend = builder
-    .AddProject<Projects.<PROJECT>_Runtime>("app-backend")
+    .AddDotnetProject("app-backend", "../src/backend/runtime/<PROJECT>.Runtime.csproj")
     .WaitFor(db)
     .WithReference(db)
     .WithUrlForEndpoint("http", url =>

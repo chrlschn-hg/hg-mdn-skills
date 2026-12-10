@@ -136,9 +136,9 @@ Order: 1, then 2, then 3 and 4; then 5, the chain 6 → 9 → 10, and 7 in paral
   - Verify: `npm run lint && npm run fmt:check && npm test && npm run build`; `rg -il 'msw|faker' dist` prints nothing
   - `AGENTS.md` ("API generation") already states the flow C# endpoints -> OpenAPI document -> Kubb; confirm it matches
 9. Set up Aspire with C# (templates: `references/aspire-host.md`)
-  - `host/` holds the AppHost; add it to the `.slnx`.  Like `src/backend`, it starts with `TreatWarningsAsErrors` and its own `host/Directory.Packages.props` (the Aspire SDK in `host.csproj` and every `Aspire.Hosting.*` version move together)
-  - Resources, whose names are a contract for the `aspire` commands and the skills: `postgres` (with its database and psql REPL), `app-backend` (dashboard link to Scalar), `app-frontend` (Vite; match `WithNpm()` to the package manager; `.WithReference(backend)` gives its `/api` proxy the backend URL), `kubb-generate-watch`, `libredb` (database UI with a seeded connection); optional `app-proxy` gives the app one origin
-  - Aspire CLI: `aspire --version` in the same version line as the host SDK
+  - `host/` holds the AppHost; add it to the `.slnx`.  Like `src/backend`, it starts with `TreatWarningsAsErrors` and its own `host/Directory.Packages.props` (Aspire 17 uses `Microsoft.NET.Sdk` with `Aspire.Hosting.AppHost` and `Aspire.Hosting.Dotnet`; keep every `Aspire.Hosting.*` package equal to the Aspire CLI's version line)
+  - Resources, whose names are a contract for the `aspire` commands and the skills: `postgres` (with its database and psql REPL), `postgres-test` (dedicated persistent Postgres on port 5433 for local `dotnet test`), `app-backend` (dashboard link to Scalar), `app-frontend` (Vite; match `WithNpm()` to the package manager; `.WithReference(backend)` gives its `/api` proxy the backend URL), `kubb-generate-watch`, `libredb` (database UI with a seeded connection); optional `app-proxy` gives the app one origin
+  - Aspire CLI: `aspire --version` in the same version line as `Aspire.Hosting.*` (`17.0.1`)
   - Agent skills: `aspire agent init --skill-locations standard --skills aspire-orchestration,aspire-monitoring` (flags per `aspire agent init --help`; if a name is rejected, choose the orchestration and monitoring skills in the prompt)
   - `AGENTS.md` already carries the core Aspire commands and the rule that new runtime components are plugged into `host/AppHost.cs`; confirm
 10. Set up the CSharpRepl hook (optional; skip: delete `src/backend/runtime/DebugRepl.cs`, and the CSharpRepl block and `CSharpReplEnvironment()` in `host/AppHost.cs`)
@@ -155,7 +155,7 @@ Order: 1, then 2, then 3 and 4; then 5, the chain 6 → 9 → 10, and 7 in paral
   - The front-end hosted apart instead: drop the Node stage and the `wwwroot` copy, and trim the CI `image` job's smoke test and `SpaHostingTests` (alternative recipe: `hg-mdn-frontend`, `references/config-deploy.md`)
   - See <gotchas /> for what the image does at runtime
 13. Set up GitHub Actions (optional; template: `references/containers-ci.md`)
-  - `ci.yml`: backend format check, build, tests (Testcontainers needs Docker); front-end lint, format check, test, build; an image job that builds the Dockerfile and runs `build/smoke.sh` against it
+  - `ci.yml`: path-based change detection; backend format check, NuGet cache, `dotnet-affected` incremental build/test on PRs against a shared Postgres service (`<PROJECT>_TEST_POSTGRES`); front-end npm cache, lint, format check, test, build; an image job that builds the Dockerfile and runs `build/smoke.sh` against it
   - `docker-publish.yml`: `latest` and `sha-<commit>` to GHCR on every push to `main` (reports `0.0.0-dev` and the commit)
   - Releases (optional, skippable; all of it in `references/release.md`): the next version is computed from Conventional Commits (`build/next-version.sh`, 0.x until 1.0.0 is declared) and `release.yml` fails while the committed OpenAPI document has a stub operation, validates, waits for approval, pushes the versioned image, and creates the GitHub Release and tag
     - At scaffolding: the files, the edits to other files (mise tasks, `ci.yml`, `AGENTS.md`, `README.md`), and `mise run release-test`

@@ -260,6 +260,7 @@ Assert the **status code** and, for ordering, a side effect (a response header) 
 - `RouteLinter_AnonymousRoutes_MatchReviewedSet` fails when the anonymous set differs from the list.
 - `RouteLinter_RealRoutes_IncludesHealthAndMe` guards the lint itself: an empty route list would make the other two pass for nothing.
 - The test project references the runtime, so endpoint discovery sees every slice; keep its `Map<PROJECT>Endpoints(...)` prefix the same as `Program.cs`.
+- Build the `WebApplication` and read `EndpointDataSource` metadata **without** calling `StartAsync()`, and cache the route list once per assembly (`Lazy<...>`): no Kestrel/TestServer host boots.
 
 ## Status codes at a glance
 

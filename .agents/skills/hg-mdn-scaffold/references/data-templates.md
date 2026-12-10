@@ -127,6 +127,7 @@ public static class DataSetup
     {
         /// <summary>
         /// Applies pending EF Core migrations.  Called once at startup after the host is built.
+        /// EF Core / Npgsql acquires an internal migration lock, so no custom advisory lock is needed.
         /// </summary>
         public async Task Use<PROJECT>DataAsync()
         {
@@ -203,31 +204,49 @@ The Zeeq Biome packages and the references to the slices it builds are added wit
 
 ### `src/backend/packages/<PROJECT>.Testing/PgDatabaseFixture.cs`
 
-One container per test session.  `EnsureCreatedAsync()` builds the schema from the current model (no migrations), so a model change needs no extra step in tests.
+`SharedType.PerTestSession` is **per test assembly**, not across the whole solution.  With many database test projects, spawning a Testcontainer in each assembly multiplies container boot and schema setup time.  This fixture reuses one shared Postgres server when available (`<PROJECT>_TEST_POSTGRES` in CI, or Aspire's persistent `postgres-test` on `127.0.0.1:5433` locally) and clones a once-created template database per assembly (`CREATE DATABASE ... TEMPLATE ...`, ~15ms).  When neither is running, it falls back to Testcontainers automatically.
 
 ```csharp
 using <PROJECT>.Data;
 using DotNet.Testcontainers.Builders;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Testcontainers.PostgreSql;
 using TUnit.Core.Interfaces;
 
 namespace <PROJECT>.Testing;
 
 /// <summary>
-/// Boots one Postgres container for the test session.  Share it with
+/// One Postgres database per test assembly, backed by a shared server when available
+/// (<see cref="EnvVar"/> in CI, or Aspire's <c>postgres-test</c> on port 5433 locally) and
+/// Testcontainers otherwise.  Share it with
 /// `[ClassDataSource&lt;PgDatabaseFixture&gt;(Shared = SharedType.PerTestSession)]`.
 /// </summary>
 /// <remarks>
-/// Faster to start than the Aspire stack; the container is removed on dispose.  The schema is
-/// built from the current model with `EnsureCreatedAsync()` (not migrations), so a model change
-/// is picked up by the next run with no extra step.
+/// Prefer <see cref="PgTransactionalTestBase"/> for per-test rollback isolation.  Use
+/// <see cref="CreateDatabaseAsync"/> only when a test genuinely needs multi-connection or
+/// host-level isolation (clones the once-created template database in ~15ms instead of
+/// re-running migrations or booting another container).
 /// </remarks>
 public class PgDatabaseFixture : IAsyncInitializer, IAsyncDisposable
 {
-    private PostgreSqlContainer? _container;
+    public const string EnvVar = "<PROJECT>_TEST_POSTGRES";
 
+    public const string DefaultLocalConnectionString =
+        "Host=127.0.0.1;Port=5433;Username=postgres;Password=postgres;Database=postgres";
+
+    private const string TemplateDatabase = "<project>_test_template";
+    private const long TemplateLockKey = 73849202;
+
+    private PostgreSqlContainer? _container;
     private DbContextOptions<AppDbContext>? _options;
+    private string? _adminConnectionString;
+    private string? _connectionString;
+    private bool _ownsAssemblyDatabase;
+    private int _templateReady;
+
+    public string ConnectionString =>
+        _connectionString ?? throw new InvalidOperationException("Fixture not initialized.");
 
     /// <summary>
     /// Creates a new context against the test database (caller disposes).
@@ -236,37 +255,194 @@ public class PgDatabaseFixture : IAsyncInitializer, IAsyncDisposable
 
     public async Task InitializeAsync()
     {
+        var external = await ResolveSharedServerAsync();
+        if (!string.IsNullOrWhiteSpace(external))
+        {
+            // Cap each assembly's pool so concurrent test processes do not exhaust the shared server.
+            var csb = new NpgsqlConnectionStringBuilder(external);
+            if (csb.MaxPoolSize == 100)
+            {
+                csb.MaxPoolSize = 16;
+            }
+
+            _adminConnectionString = csb.ConnectionString;
+            _connectionString = await CreateDatabaseAsync("<project>_asm", csb.MaxPoolSize);
+            _ownsAssemblyDatabase = true;
+            _options = BuildOptions(_connectionString);
+            return;
+        }
+
         _container = new PostgreSqlBuilder("postgres:18")
             .WithPortBinding(5432, true)
+            // Postgres 18's init phase logs "ready to accept connections" on a throwaway unix-socket
+            // server before restarting; `-h localhost` probes TCP, which only the final server opens.
             .WithWaitStrategy(
                 Wait.ForUnixContainer()
-                    .UntilMessageIsLogged("database system is ready to accept connections")
-                    .UntilInternalTcpPortIsAvailable(5432)
+                    .UntilCommandIsCompleted("pg_isready", "-h", "localhost", "-p", "5432")
             )
             .WithAutoRemove(true)
             .Build();
 
         await _container.StartAsync();
-
-        var options = new DbContextOptionsBuilder<AppDbContext>();
-        options
-            .Configure<PROJECT>Db(_container.GetConnectionString())
-            .EnableDetailedErrors()
-            .EnableSensitiveDataLogging();
-        _options = options.Options;
+        _adminConnectionString = _container.GetConnectionString();
+        _connectionString = _adminConnectionString;
+        _options = BuildOptions(_connectionString);
 
         await using var context = CreateContext();
         await context.Database.EnsureCreatedAsync();
     }
 
+    /// <summary>
+    /// Clones a fresh database from <see cref="TemplateDatabase"/> in ~15ms for tests that need
+    /// database-level isolation (drop it in cleanup with <see cref="DropDatabaseAsync"/>).
+    /// </summary>
+    public async Task<string> CreateDatabaseAsync(string prefix, int maxPoolSize = 16)
+    {
+        var databaseName = $"{prefix}_{Guid.NewGuid():N}";
+        if (Volatile.Read(ref _templateReady) == 0)
+        {
+            await WithAdvisoryLockAsync(TemplateLockKey, EnsureTemplateDatabaseAsync);
+            Volatile.Write(ref _templateReady, 1);
+        }
+
+        await WithAdvisoryLockAsync(
+            TemplateLockKey,
+            () =>
+                ExecuteAdminSqlAsync(
+                    $"CREATE DATABASE \"{databaseName}\" TEMPLATE \"{TemplateDatabase}\""
+                )
+        );
+
+        return WithDatabase(_adminConnectionString!, databaseName, maxPoolSize);
+    }
+
+    public async Task DropDatabaseAsync(string databaseConnectionString)
+    {
+        var database = new NpgsqlConnectionStringBuilder(databaseConnectionString).Database;
+        if (string.IsNullOrWhiteSpace(database))
+        {
+            return;
+        }
+
+        using (var conn = new NpgsqlConnection(databaseConnectionString))
+        {
+            NpgsqlConnection.ClearPool(conn);
+        }
+
+        await ExecuteAdminSqlAsync($"DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE)");
+    }
+
     public async ValueTask DisposeAsync()
     {
+        if (_ownsAssemblyDatabase && _connectionString is not null)
+        {
+            await DropDatabaseAsync(_connectionString);
+        }
+
         if (_container is not null)
         {
             await _container.DisposeAsync();
         }
 
         GC.SuppressFinalize(this);
+    }
+
+    private static DbContextOptions<AppDbContext> BuildOptions(string connectionString) =>
+        new DbContextOptionsBuilder<AppDbContext>()
+            .Configure<PROJECT>Db(connectionString)
+            .EnableDetailedErrors()
+            .EnableSensitiveDataLogging()
+            .Options;
+
+    private static async Task<string?> ResolveSharedServerAsync()
+    {
+        var configured = Environment.GetEnvironmentVariable(EnvVar);
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            return configured;
+        }
+
+        var probe = new NpgsqlConnectionStringBuilder(DefaultLocalConnectionString)
+        {
+            Timeout = 1,
+            Pooling = false,
+        }.ConnectionString;
+        try
+        {
+            await using var conn = new NpgsqlConnection(probe);
+            await conn.OpenAsync();
+            return DefaultLocalConnectionString;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task EnsureTemplateDatabaseAsync()
+    {
+        await using var conn = new NpgsqlConnection(_adminConnectionString);
+        await conn.OpenAsync();
+        await using var check = new NpgsqlCommand(
+            "SELECT 1 FROM pg_database WHERE datname = @name",
+            conn
+        );
+        check.Parameters.AddWithValue("name", TemplateDatabase);
+        if (await check.ExecuteScalarAsync() is not null)
+        {
+            return;
+        }
+
+        await ExecuteAdminSqlAsync($"CREATE DATABASE \"{TemplateDatabase}\"");
+        var templateCs = WithDatabase(_adminConnectionString!, TemplateDatabase, maxPoolSize: 4);
+        await using (var context = new AppDbContext(BuildOptions(templateCs)))
+        {
+            await context.Database.EnsureCreatedAsync();
+        }
+
+        using var templateConn = new NpgsqlConnection(templateCs);
+        NpgsqlConnection.ClearPool(templateConn);
+    }
+
+    private async Task WithAdvisoryLockAsync(long key, Func<Task> action)
+    {
+        await using var conn = new NpgsqlConnection(_adminConnectionString);
+        await conn.OpenAsync();
+        await using (var lockCmd = new NpgsqlCommand($"SELECT pg_advisory_lock({key})", conn))
+        {
+            await lockCmd.ExecuteNonQueryAsync();
+        }
+
+        try
+        {
+            await action();
+        }
+        finally
+        {
+            await using var unlockCmd = new NpgsqlCommand(
+                $"SELECT pg_advisory_unlock({key})",
+                conn
+            );
+            await unlockCmd.ExecuteNonQueryAsync();
+        }
+    }
+
+    private async Task ExecuteAdminSqlAsync(string sql)
+    {
+        await using var conn = new NpgsqlConnection(_adminConnectionString);
+        await conn.OpenAsync();
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    private static string WithDatabase(string baseConnectionString, string database, int maxPoolSize)
+    {
+        var csb = new NpgsqlConnectionStringBuilder(baseConnectionString)
+        {
+            Database = database,
+            MaxPoolSize = maxPoolSize,
+        };
+        return csb.ConnectionString;
     }
 }
 ```

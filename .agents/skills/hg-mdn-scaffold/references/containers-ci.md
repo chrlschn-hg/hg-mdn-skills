@@ -199,13 +199,12 @@ echo "OK: $health"
 
 ### `.github/workflows/ci.yml`
 
-Backend tests use Testcontainers (Docker is preinstalled on `ubuntu-latest`).  `--report-trx` and `--results-directory` are Microsoft Testing Platform options.  The `image` job builds the Dockerfile (a broken image is found on the pull request, not at publish time) and runs `build/smoke.sh` against it with a Postgres service; the app applies its migrations on start.  CI allows stub operations (`x-implementation: stub` in the OpenAPI document): a contract PR merges before its handlers exist.  The release path does not (`references/release.md`, the "No stub operations" step); `StubLintTests` keeps the list of stubs reviewed.
+Backend tests share one Postgres service container (`<PROJECT>_TEST_POSTGRES`) across all test assemblies instead of booting a Testcontainer per project.  A `changes` job skips backend or front-end jobs when unchanged on PRs; `dotnet-affected` narrows PR builds and tests to impacted projects (falling back to the full `.slnx` on `main` and release calls).  `--report-trx` and `--results-directory` are Microsoft Testing Platform options.  The `image` job builds the Dockerfile (a broken image is found on the pull request, not at publish time) and runs `build/smoke.sh` against it with a Postgres service; the app applies its migrations on start.  CI allows stub operations (`x-implementation: stub` in the OpenAPI document): a contract PR merges before its handlers exist.  The release path does not (`references/release.md`, the "No stub operations" step); `StubLintTests` keeps the list of stubs reviewed.
 
 ```yaml
 # Build and test on every pull request and on pushes to main.  Stub operations are legal here
 # (a contract merges before its handlers); the release workflow rejects them.
 #
-# Backend integration tests use Testcontainers, which needs Docker; ubuntu runners have it.
 # Tools (.NET SDK, Node, ...) come from `.config/mise.toml` so CI matches local development.
 
 name: CI
@@ -214,6 +213,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
@@ -221,33 +221,137 @@ permissions:
   checks: write
   pull-requests: write
 
+# Cancel superseded runs on the same PR; never cancel main or release calls.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   DOTNET_NOLOGO: true
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
 
 jobs:
-  backend:
-    name: Backend
+  # Skip backend or front-end jobs when unchanged on PRs; main and release calls always run both.
+  changes:
+    name: Detect changes
     runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      frontend: ${{ steps.filter.outputs.frontend }}
     steps:
       - uses: actions/checkout@v7
+        if: ${{ github.event_name == 'pull_request' }}
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "backend=true" >> "$GITHUB_OUTPUT"
+            echo "frontend=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          files=$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")
+          backend=false
+          frontend=false
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            case "$file" in
+              src/backend/*|host/*|<project>.slnx|global.json|.config/mise.toml|.config/dotnet-tools.json|build/*|.github/workflows/ci.yml)
+                backend=true ;;
+            esac
+            case "$file" in
+              src/app/*|.config/mise.toml|.github/workflows/ci.yml)
+                frontend=true ;;
+            esac
+          done <<< "$files"
+
+          echo "backend=$backend" >> "$GITHUB_OUTPUT"
+          echo "frontend=$frontend" >> "$GITHUB_OUTPUT"
+
+  backend:
+    name: Backend
+    needs: changes
+    if: ${{ needs.changes.outputs.backend == 'true' }}
+    runs-on: ubuntu-latest
+    services:
+      # One shared Postgres container for every DB test assembly (`PgDatabaseFixture` reads `<PROJECT>_TEST_POSTGRES`).
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -h localhost -p 5432 -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+          --shm-size=256m
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       # Installs every tool in `.config/mise.toml` and caches them.
       - uses: jdx/mise-action@v5
 
+      - name: Cache NuGet packages
+        uses: actions/cache@v5
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('src/backend/Directory.Packages.props', 'src/backend/**/*.csproj', 'host/*.csproj') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
       - name: Check formatting
         run: csharpier check src host
 
+      # Narrow PR builds and tests to affected projects; main and release calls run the full solution.
+      - name: Select build and test target
+        id: target
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "solution=<project>.slnx" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          base=$(git merge-base "origin/${{ github.base_ref }}" HEAD)
+          mkdir -p .agents/scratch
+          status=0
+          dotnet-affected \
+            --filter-file-path <project>.slnx \
+            --from "$base" \
+            --uncommitted none \
+            --format slnf \
+            --output-dir .agents/scratch \
+            --output-name affected || status=$?
+          if [[ "$status" -eq 166 ]]; then
+            echo "solution=" >> "$GITHUB_OUTPUT"
+          elif [[ "$status" -eq 0 ]]; then
+            echo "solution=.agents/scratch/affected.slnf" >> "$GITHUB_OUTPUT"
+          else
+            exit "$status"
+          fi
+
       - name: Restore
-        run: dotnet restore
+        if: ${{ steps.target.outputs.solution != '' }}
+        run: dotnet restore "${{ steps.target.outputs.solution }}"
 
       # Build once so compile errors are reported separately from test failures.
       - name: Build
-        run: dotnet build --no-restore
+        if: ${{ steps.target.outputs.solution != '' }}
+        run: dotnet build "${{ steps.target.outputs.solution }}" --no-restore
 
       # The build rewrites the OpenAPI document; the front-end client and the Docker image are
       # generated from the committed copy, so a difference is a contract change nobody committed.
       - name: OpenAPI document is committed and current
+        if: ${{ steps.target.outputs.solution != '' }}
         run: |
           # `git diff --exit-code` passes for a new, untracked document.  `git status` fails for an
           # untracked, modified, or staged-but-uncommitted file.
@@ -261,10 +365,13 @@ jobs:
       # Microsoft.Testing.Platform (see `global.json`) uses reporters instead of VSTest loggers;
       # `--report-trx` writes the TRX consumed by the report action below.
       - name: Test
-        run: dotnet test --solution <project>.slnx --no-build --disable-logo --results-directory TestResults --report-trx
+        if: ${{ steps.target.outputs.solution != '' }}
+        env:
+          <PROJECT>_TEST_POSTGRES: Host=localhost;Port=5432;Username=postgres;Password=postgres;Database=postgres
+        run: dotnet test --solution "${{ steps.target.outputs.solution }}" --no-build --disable-logo --results-directory TestResults --report-trx
 
       - name: Upload test results
-        if: ${{ always() }}
+        if: ${{ always() && steps.target.outputs.solution != '' }}
         uses: actions/upload-artifact@v7
         with:
           name: backend-test-results
@@ -272,13 +379,15 @@ jobs:
           if-no-files-found: warn
 
       - name: Publish test report
-        if: ${{ always() }}
+        if: ${{ always() && steps.target.outputs.solution != '' }}
         uses: EnricoMi/publish-unit-test-result-action@v2
         with:
           files: TestResults/**/*.trx
 
   frontend:
     name: Front-end
+    needs: changes
+    if: ${{ needs.changes.outputs.frontend == 'true' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -287,6 +396,14 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: jdx/mise-action@v5
+
+      - name: Cache npm
+        uses: actions/cache@v5
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('src/app/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
 
       # Fails if the lockfile is out of date.
       - name: Install
@@ -311,6 +428,8 @@ jobs:
   # is not served is found on the pull request, not when publishing.
   image:
     name: Image
+    needs: changes
+    if: ${{ needs.changes.outputs.backend == 'true' || needs.changes.outputs.frontend == 'true' }}
     runs-on: ubuntu-latest
     # The app applies its migrations at startup, so the container needs a database.
     services:
